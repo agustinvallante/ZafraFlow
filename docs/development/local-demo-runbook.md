@@ -651,12 +651,13 @@ node chatbot/tests/demo-rehearsal.mjs --sin-frontend
 node chatbot/tests/demo-rehearsal.mjs --conservar # no borra la base e imprime su ruta
 ```
 
-Levanta la API real con una SQLite temporal y claves aleatorias que no imprime, y ejecuta **dos veces** ambos escenarios. En cada pasada:
+Levanta la API real con una SQLite temporal y claves aleatorias. Comprueba la lectura de un historial de más de 50 mensajes con tráfico ficticio entre páginas y dos conversaciones separadas. Luego ejecuta **dos veces** ambos escenarios. En cada pasada:
 
 - **A**: el turno se solicita y se consulta por el canal **simulado** (`Chatbot.json` + agente doble, herramientas `Create Appointment` y `Lookup Appointments By Phone` contra la API real), se verifica en `GET /api/v1/windows` y en el proxy del dashboard, y avanza `EN_CAMINO → … → FINALIZADO` con `409` ante saltos y cambios posteriores.
+- Durante `EN_CAMINO`, dos mensajes ficticios ejecutan `Report Incident` y `Resolve Incident`. La lectura activa debe mostrar primero el incidente y después la parada resuelta, con el mismo estado, ventana y cupo.
 - **B**: reserva, cancela, comprueba el cupo liberado y lo reutiliza con una nueva solicitud; luego cancela ese segundo turno para poder repetir.
 - Verifica en SQLite que `Ventanas.Occupied` es igual a los turnos no cancelados de cada ventana y que ningún camión tiene dos turnos activos.
-- **Reinicia la API con el mismo archivo** y exige que turnos, estados, ocupación y conversaciones sean idénticos.
+- **Reinicia la API con el mismo archivo** y exige que turnos, estados, ocupación, incidentes y conversaciones sean idénticos.
 
 Cada línea indica `[REAL]` o `[SIMULADO]`. El final imprime `Ensayo completo: … reinicio sin pérdida` y declara que el canal fue simulado; un fallo termina con código 1. No toca bases existentes ni `transportistas.private.json`. No corre en CI.
 

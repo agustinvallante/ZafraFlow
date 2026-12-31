@@ -35,7 +35,7 @@ const MENSAJES_POR_CODIGO: Record<string, string> = {
   APPOINTMENT_NOT_FOUND: "El turno ya no existe.",
   ACTIVE_APPOINTMENT_EXISTS: "El camión ya tiene un turno activo.",
   NO_CAPACITY: "No hay capacidad disponible en las próximas ventanas.",
-  INVALID_TRANSITION: "El turno cambió de estado y la acción ya no es válida. Se recargaron los datos.",
+  INVALID_TRANSITION: "El estado actual del turno no permite esta acción.",
   UNAUTHENTICATED:
     "El servidor del frontend no tiene configurada la clave del dashboard (AGROFLOW_DASHBOARD_KEY) o la API la rechazó.",
   DUPLICATE_DNI: "Ya existe un transportista con ese DNI.",

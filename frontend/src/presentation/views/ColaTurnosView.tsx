@@ -42,6 +42,7 @@ export function ColaTurnosView() {
     setTelefono,
     detalleId,
     detalle,
+    errorDetalle,
     abrirDetalle,
     cerrarDetalle,
     crearTurno,
@@ -214,10 +215,16 @@ export function ColaTurnosView() {
       {detalleId && (
         <div className="alert-card detalle-turno" style={{ marginBottom: 22, maxWidth: 640 }}>
           <h3>Detalle del turno</h3>
-          {!detalle ? (
+          {errorDetalle && (
+            <div className="aviso-desactualizado" role="alert">
+              <strong>{detalle ? "Detalle desactualizado." : "No se pudo cargar el detalle."}</strong>{" "}
+              {errorDetalle} Se reintenta automáticamente.
+            </div>
+          )}
+          {!detalle && !errorDetalle && (
             <LoadingState label="Cargando detalle..." />
-          ) : (
-            <>
+          )}
+          {detalle && (
               <dl>
                 <dt>Estado</dt>
                 <dd><EstadoBadge estado={detalle.estado} /></dd>
@@ -246,12 +253,11 @@ export function ColaTurnosView() {
                   </>
                 )}
               </dl>
-              <div style={{ display: "flex", gap: 10 }}>
-                {acciones(detalle)}
-                <button className="btn-mini" onClick={cerrarDetalle}>Cerrar</button>
-              </div>
-            </>
           )}
+          <div style={{ display: "flex", gap: 10 }}>
+            {detalle && acciones(detalle)}
+            <button className="btn-mini" onClick={cerrarDetalle}>Cerrar</button>
+          </div>
         </div>
       )}
 

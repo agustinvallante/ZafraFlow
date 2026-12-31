@@ -65,7 +65,7 @@ export interface ViajeSimulado {
   fincaId: string;
   salidaMs: number;
   velocidadKmh: number;
-  /** Minutos que el viaje tarda de más; reemplaza a la llegada confirmada que informará la API. */
+  /** Minutos adicionales para calcular la llegada del viaje manual simulado. */
   retrasoMin: number;
 }
 
@@ -83,7 +83,8 @@ export interface ViajeCalculado {
   finca: FincaMapa;
   distanciaKm: number;
   llegadaEstimadaMs: number;
-  llegadaMs: number;
+  /** Hora de llegada del viaje manual. La API puede confirmar el estado sin informar la hora. */
+  llegadaMs: number | null;
   situacion: SituacionViaje;
   /** Presente si el viaje sale de un turno de la cola; si no, es un viaje de la demo. */
   turno?: TurnoDelViaje;

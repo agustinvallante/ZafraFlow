@@ -42,7 +42,7 @@ const restanteKm = (patente = "AF123BC") => {
 };
 /** Minutos del día de la llegada estimada que muestra el detalle. */
 const llegadaMin = (patente = "AF123BC") => {
-  const [h, m] = detalleCamion(patente).getByText("Llegada").nextElementSibling!.textContent!.split(" ")[0].split(":");
+  const [h, m] = detalleCamion(patente).getByText("Llegada estimada").nextElementSibling!.textContent!.split(" ")[0].split(":");
   return Number(h) * 60 + Number(m);
 };
 const tramosGuardados = () => JSON.parse(localStorage.getItem(CLAVE_ALMACENAMIENTO) ?? "{}").tramosReloj;
@@ -166,6 +166,40 @@ describe("MapaView", () => {
     await esperarLectura();
     expect(contador(/Llegaron (\d+)/)).toBe("1");
     expect(contador(/En la puerta (\d+)/)).toBe("0");
+  });
+
+  it.each([0, 120])("confirma la llegada sin atribuirle la estimación tras %i minutos de viaje", async (minutos) => {
+    const enViaje = { ...turnoBase, estado: "viaje", salidaEn: iso(Date.now() - minutos * MINUTO) };
+    mocks.turnos.mockResolvedValueOnce([enViaje]).mockResolvedValue([{ ...enViaje, estado: "cancha" }]);
+    await montar();
+    clic("Ver camión AF123BC");
+    expect(Number.isFinite(llegadaMin())).toBe(true);
+    expect(detalleCamion("AF123BC").getByText("Posición y llegada estimadas, sin GPS.")).toBeTruthy();
+
+    await esperarLectura();
+
+    expect(contador(/Llegaron (\d+)/)).toBe("1");
+    expect(screen.getByText("Llegada confirmada")).toBeTruthy();
+    const detalle = detalleCamion("AF123BC");
+    expect(detalle.getByText("Confirmada · hora sin registrar")).toBeTruthy();
+    expect(detalle.getByText("Posición estimada, sin GPS")).toBeTruthy();
+    expect(detalle.queryByText("Llegada estimada")).toBeNull();
+  });
+
+  it("agrupa llegadas de API sin hora efectiva y conserva el total tras recargar", async () => {
+    mocks.turnos.mockResolvedValue([
+      { ...turnoBase, estado: "ingresado", salidaEn: iso(Date.now()) },
+      { ...turnoBase, id: "t2", patente: "AF456DE", estado: "descargando", salidaEn: iso(Date.now() - 2 * MINUTO) },
+    ]);
+    const vista = await montar();
+    expect(contador(/Llegaron (\d+)/)).toBe("2");
+    vista.unmount();
+    await montar();
+
+    const mapa = within(screen.getByRole("img"));
+    expect(mapa.getByText(/2 CAMIONES LLEGARON/)).toBeTruthy();
+    expect(mapa.queryByText(/AF123BC · LLEGÓ|AF456DE · LLEGÓ/)).toBeNull();
+    expect(contador(/Llegaron (\d+)/)).toBe("2");
   });
 
   it("si la API no informa la salida, el camión sale cuando el mapa lo ve en camino", async () => {
@@ -512,6 +546,31 @@ describe("MapaView", () => {
     expect(mocks.turnos).toHaveBeenCalledTimes(2);
     await esperarLectura(6_000);
     expect(mocks.turnos).toHaveBeenCalledTimes(4);
+  });
+
+  it("espera la lectura pendiente antes de consultar otra vez y conserva los turnos al fallar", async () => {
+    const enViaje = { ...turnoBase, estado: "viaje", salidaEn: iso(Date.now() - MINUTO) };
+    const incidente = pinchazo(iso(Date.now()));
+    let entregarAnterior!: (turnos: unknown[]) => void;
+    mocks.turnos
+      .mockReturnValueOnce(new Promise((resolver) => { entregarAnterior = resolver; }))
+      .mockResolvedValueOnce([enViaje])
+      .mockRejectedValueOnce(new Error("API no disponible"))
+      .mockResolvedValue([enViaje]);
+    await montar();
+    await esperarLectura();
+    expect(mocks.turnos).toHaveBeenCalledTimes(1);
+    await act(async () => entregarAnterior([{ ...enViaje, incidente }]));
+    expect(contador(/Demora (\d+)/)).toBe("1");
+
+    await esperarLectura();
+    expect(contador(/Demora (\d+)/)).toBe("0");
+    await esperarLectura();
+    expect(screen.getByRole("alert").textContent).toContain("Turnos desactualizados.");
+    expect(contador(/En ruta (\d+)/)).toBe("1");
+    await esperarLectura();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(contador(/Demora (\d+)/)).toBe("0");
   });
 
   it("registra un tramo del reloj por cada cambio de velocidad y +1 h; Hora real lo borra", async () => {

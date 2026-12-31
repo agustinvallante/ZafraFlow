@@ -34,13 +34,13 @@ function detalleTiempo(
       // Un turno asignado sale cuando el transportista lo avisa, no a una hora prevista.
       return turno ? "Espera aviso de salida" : `Sale ${hora(viaje.salidaMs)}`;
     case "en-ruta":
-      return `Llega ${hora(llegadaEstimadaMs)} · ${minutos(llegadaEstimadaMs - ahoraMs)} min`;
+      return `Llegada estimada ${hora(llegadaEstimadaMs)} · ${minutos(llegadaEstimadaMs - ahoraMs)} min`;
     case "demora":
       return `Debía llegar ${hora(llegadaEstimadaMs)} · +${minutos(ahoraMs - llegadaEstimadaMs)} min`;
     case "en-puerta":
       return "Esperando ingreso";
     case "en-playa":
-      return `Al ingenio a las ${hora(llegadaMs)}`;
+      return llegadaMs === null ? "Llegada confirmada" : `Al ingenio a las ${hora(llegadaMs)}`;
   }
 }
 
@@ -54,6 +54,7 @@ export function MapaView() {
     errorFincas,
     reintentarFincas,
     errorTurnos,
+    turnosDesactualizados,
     turnosSinFinca,
     viajes,
     multiplicador,
@@ -129,8 +130,8 @@ export function MapaView() {
 
       {errorTurnos && (
         <div role="alert" className="mapa-aviso">
-          <strong>No se pudo leer la cola de turnos.</strong> {errorTurnos} Se
-          reintenta sola.
+          <strong>{turnosDesactualizados ? "Turnos desactualizados." : "No se pudo leer la cola de turnos."}</strong>{" "}
+          {errorTurnos} Se reintenta automáticamente.
         </div>
       )}
       {turnosSinFinca > 0 && (
