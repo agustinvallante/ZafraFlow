@@ -299,10 +299,10 @@ describe("useColaTurnos con respuestas de detalle fuera de orden", () => {
 
     expect(result.current.detalleId).toBe("B");
     expect(result.current.detalle?.id).toBe("B");
-    expect(result.current.errorAccion).toBeNull();
+    expect(result.current.errorDetalle).toBeNull();
   });
 
-  it("en el polling, una respuesta vieja del mismo turno no pisa una más nueva", async () => {
+  it("no superpone lecturas periódicas del detalle y descarta la anterior si se vuelve a abrir", async () => {
     const inicial = diferida<Turno>();
     const pollingViejo = diferida<Turno>();
     const pollingNuevo = diferida<Turno>();
@@ -317,6 +317,9 @@ describe("useColaTurnos con respuestas de detalle fuera de orden", () => {
     await act(async () => inicial.resolver(turnoA));
     await esperar(INTERVALO_POLLING_MS);
     await esperar(INTERVALO_POLLING_MS);
+    expect(obtenerDetalle).toHaveBeenCalledTimes(2);
+
+    act(() => result.current.abrirDetalle("A"));
     expect(obtenerDetalle).toHaveBeenCalledTimes(3);
 
     await act(async () => pollingNuevo.resolver({ ...turnoA, estado: "viaje" }));
@@ -337,6 +340,55 @@ describe("useColaTurnos con respuestas de detalle fuera de orden", () => {
 
     expect(result.current.detalleId).toBeNull();
     expect(result.current.detalle).toBeNull();
+  });
+});
+
+describe("useColaTurnos: refresco de la consulta vigente", () => {
+  const otro: Turno = { ...turno, id: "t2", patente: "AF456DE" };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    obtenerTurnos.mockReset();
+    cambiarEstado.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("carga la lista aunque cada lectura tarde más que el intervalo", async () => {
+    obtenerTurnos.mockImplementation(() => new Promise<Turno[]>((resolver) => {
+      setTimeout(() => resolver([turno]), INTERVALO_POLLING_MS + 1000);
+    }));
+    const { result } = renderHook(() => useColaTurnos());
+
+    await esperar(INTERVALO_POLLING_MS + 1000);
+
+    expect(obtenerTurnos).toHaveBeenCalledTimes(1);
+    expect(result.current.estadoCarga).toBe("ok");
+    expect(result.current.turnos).toEqual([turno]);
+  });
+
+  it("refresca el filtro vigente al terminar una transición y descarta la lectura anterior", async () => {
+    const mutacion = diferida<Turno>();
+    const lecturaAnterior = diferida<Turno[]>();
+    cambiarEstado.mockReturnValueOnce(mutacion.promesa);
+    obtenerTurnos.mockImplementation(({ patente }) => Promise.resolve(patente ? [otro] : [turno]));
+    const { result } = renderHook(() => useColaTurnos());
+    await esperar();
+    obtenerTurnos.mockReturnValueOnce(lecturaAnterior.promesa);
+    await esperar(INTERVALO_POLLING_MS);
+    act(() => { void result.current.cambiarEstado(turno.id, "viaje"); });
+    act(() => result.current.setPatente(otro.patente));
+    await esperar();
+
+    await act(async () => mutacion.resolver({ ...turno, estado: "viaje" }));
+    await act(async () => lecturaAnterior.resolver([turno]));
+
+    expect(obtenerTurnos).toHaveBeenLastCalledWith(expect.objectContaining({ patente: otro.patente }));
+    expect(result.current.estadoCarga).toBe("ok");
+    expect(result.current.turnos).toEqual([otro]);
   });
 });
 

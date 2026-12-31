@@ -128,8 +128,8 @@ export function calcularViajeDeTurno(
     finca,
     distanciaKm,
     llegadaEstimadaMs,
-    // La API no publica la hora real de llegada: se usa la estimada.
-    llegadaMs: llegadaEstimadaMs,
+    // El estado confirma la llegada. La API aún no informa su hora efectiva.
+    llegadaMs: null,
     situacion,
     turno: {
       id: turno.id,

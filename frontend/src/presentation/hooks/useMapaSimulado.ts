@@ -146,39 +146,46 @@ function registrarVistos(vistos: Record<string, number>, claves: string[], ahora
 const limitar = (vistos: Record<string, number>, hastaMs: number) =>
   Object.fromEntries(Object.entries(vistos).map(([clave, ms]) => [clave, Math.min(ms, hastaMs)]));
 
+const SIN_TURNOS: Turno[] = [];
+
 /**
  * Turnos activos de la cola. Ante una falla se conserva la última lectura.
  * También registra la hora del mapa (`relojMapa`) en que ve por primera vez cada incidente abierto y cada turno en
  * camino: si la API no informa la salida, el camión sale cuando el mapa lo vio en camino.
  */
 function useTurnosActivos(relojMapa: () => number) {
-  const [turnos, setTurnos] = useState<Turno[]>([]);
+  const [turnos, setTurnos] = useState<Turno[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [detenidos, setDetenidos] = useState<Record<string, number>>({});
   const [salidas, setSalidas] = useState<Record<string, number>>({});
+  const lecturaActual = useRef<{ pendiente: boolean } | null>(null);
 
   useEffect(() => {
-    let vigente = true;
-    const leer = () =>
-      container.turnos.obtenerTurnosActivos
-        .execute()
-        .then((t) => {
-          if (!vigente) return;
-          setTurnos(t);
-          setError(null);
-          const ahora = relojMapa();
-          const incidentes = t.flatMap((turno) => (turno.incidente ? [turno.incidente.id] : []));
-          setDetenidos((d) => registrarVistos(d, incidentes, ahora));
-          const enCamino = t.flatMap((turno) => (turno.estado === "viaje" ? [turno.id] : []));
-          setSalidas((s) => registrarVistos(s, enCamino, ahora));
-        })
-        .catch((e: unknown) => {
-          if (vigente) setError(e instanceof Error && e.message ? e.message : "No se pudo leer la cola de turnos.");
-        });
-    leer();
+    const consulta = { pendiente: false };
+    lecturaActual.current = consulta;
+    const leer = async () => {
+      if (lecturaActual.current !== consulta || lecturaActual.current.pendiente) return;
+      lecturaActual.current.pendiente = true;
+      try {
+        const turnos = await container.turnos.obtenerTurnosActivos.execute();
+        if (lecturaActual.current !== consulta) return;
+        setTurnos(turnos);
+        setError(null);
+        const ahora = relojMapa();
+        const incidentes = turnos.flatMap((turno) => (turno.incidente ? [turno.incidente.id] : []));
+        setDetenidos((d) => registrarVistos(d, incidentes, ahora));
+        const enCamino = turnos.flatMap((turno) => (turno.estado === "viaje" ? [turno.id] : []));
+        setSalidas((s) => registrarVistos(s, enCamino, ahora));
+      } catch (e) {
+        if (lecturaActual.current === consulta) setError(e instanceof Error && e.message ? e.message : "No se pudo leer la cola de turnos.");
+      } finally {
+        if (lecturaActual.current === consulta) lecturaActual.current.pendiente = false;
+      }
+    };
+    void leer();
     const id = setInterval(leer, INTERVALO_TURNOS_MS);
     return () => {
-      vigente = false;
+      lecturaActual.current = null;
       clearInterval(id);
     };
   }, [relojMapa]);
@@ -189,7 +196,7 @@ function useTurnosActivos(relojMapa: () => number) {
     setSalidas((s) => limitar(s, hastaMs));
   }, []);
 
-  return { turnos, error, detenidos, salidas, limitarVistos };
+  return { turnos: turnos ?? SIN_TURNOS, error, desactualizado: turnos !== null && error !== null, detenidos, salidas, limitarVistos };
 }
 
 export function useMapaSimulado() {
@@ -354,6 +361,7 @@ export function useMapaSimulado() {
     errorFincas: fincasApi.error,
     reintentarFincas: fincasApi.reintentar,
     errorTurnos: cola.error,
+    turnosDesactualizados: cola.desactualizado,
     /** Turnos activos cuya finca no está en el catálogo: no se pueden ubicar en el mapa. */
     turnosSinFinca: fincasApi.fincas ? cola.turnos.filter((t) => !fincaDelTurno(t, fincas)).length : 0,
     viajes,

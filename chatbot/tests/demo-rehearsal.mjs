@@ -1,6 +1,6 @@
 // Ensayo reproducible del guion de la demo LocalDemo (issue #111).
 //
-//   Escenario A: turno solicitado por el canal SIMULADO, consultado y llevado hasta FINALIZADO.
+//   Escenario A: alta por canal simulado, incidente en ruta, resolución y cierre del turno.
 //   Escenario B: turno cancelado, cupo liberado y reutilizado por una nueva solicitud.
 //   Tras cada ejecución se reinicia la API con el MISMO archivo SQLite y se compara todo.
 //   Se ejecutan dos pasadas seguidas sobre esa base.
@@ -163,15 +163,19 @@ function filas(sql) {
 }
 
 /** Ejecuta Chatbot.json contra la API real; Evolution y el agente son dobles. */
-function ejecutarCanal(jid, id, usarHerramientas) {
+function ejecutarCanal(jid, id, usarHerramientas, texto = fixture.data.message.conversation) {
   const dobles = { agente: 0, evolution: 0 };
   return simulate(workflow, {
-    body: { ...fixture, data: { ...fixture.data, key: { ...fixture.data.key, remoteJid: jid, id } } },
+    body: { ...fixture, data: {
+      ...fixture.data,
+      key: { ...fixture.data.key, remoteJid: jid, id },
+      message: { conversation: texto },
+    } },
     env: { AGROFLOW_API_URL: API, EVOLUTION_INTERNAL_URL: 'http://evolution.test', EVOLUTION_INSTANCE: INSTANCE },
     http: async request => {
-      if (!request.url.startsWith(API)) {
+      if (new URL(request.url).origin !== API) {
         dobles.evolution += 1;
-        return { statusCode: 201, body: { key: { id: 'REHEARSAL-PROVIDER-1' } } };
+        return { statusCode: 201, body: { key: { id: `${id}-REPLY` } } };
       }
       const withKey = request.credential === 'AgroFlow Service Key account';
       assert.ok(withKey || new URL(request.url).pathname.startsWith('/api/v1/appointments'),
@@ -185,10 +189,50 @@ function ejecutarCanal(jid, id, usarHerramientas) {
     },
     agent: async ({ callTool }) => {
       dobles.agente += 1;
-      await usarHerramientas(callTool);
-      return '[SINTÉTICO] Tu turno quedó registrado.';
+      return await usarHerramientas(callTool) ?? '[SINTÉTICO] Tu turno quedó registrado.';
     },
   }).then(resultado => ({ resultado, dobles }));
+}
+
+async function probarHistorialConLlegadas() {
+  const enviar = async (actor, id) => {
+    const jid = `${actor.phone.slice(1)}@s.whatsapp.net`;
+    const { resultado, dobles } = await ejecutarCanal(jid, id, () => `[SINTÉTICO] Respuesta ${id}.`, `[SINTÉTICO] Mensaje ${id}.`);
+    assert.deepEqual(dobles, { agente: 1, evolution: 1 });
+    assert.equal(resultado.outputs.get('Update Send Status').body.sendStatus, 'ACCEPTED');
+    return resultado.outputs.get('Register Inbound Message').body;
+  };
+  const base = SIN_FRONTEND ? API : FRONT;
+  const leer = async (id, cursor = null) => {
+    const query = new URLSearchParams({ limit: 50 });
+    if (cursor) query.set('cursor', cursor);
+    const pagina = await call(`${base}/api/v1/conversations/${id}/messages?${query}`, { headers: SIN_FRONTEND ? DASH : {} });
+    assert.equal(pagina.status, 200);
+    return pagina.body;
+  };
+
+  const inicial = await enviar(ACTOR_A, 'REHEARSAL-HISTORY-0');
+  for (let i = 1; i < 26; i++) await enviar(ACTOR_A, `REHEARSAL-HISTORY-${i}`);
+  const primera = await leer(inicial.conversationId);
+  assert.equal(primera.items.length, 50);
+  assert.ok(primera.nextCursor);
+
+  const nuevo = await enviar(ACTOR_A, 'REHEARSAL-HISTORY-NEW');
+  const otro = await enviar(ACTOR_B, 'REHEARSAL-HISTORY-OTHER');
+  const resto = await leer(inicial.conversationId, primera.nextCursor);
+  const mensajes = [...primera.items, ...resto.items];
+  const ids = mensajes.map(m => m.id);
+  const fechas = mensajes.map(m => Date.parse(m.persistedAt));
+  assert.equal(resto.nextCursor, null);
+  assert.equal(mensajes.length, 54);
+  assert.equal(new Set(ids).size, mensajes.length);
+  assert.deepEqual(fechas, [...fechas].sort((a, b) => a - b));
+  assert.ok(ids.includes(nuevo.messageId));
+  assert.ok(!ids.includes(otro.messageId));
+  const otroHistorial = await leer(otro.conversationId);
+  assert.deepEqual(otroHistorial.items.map(m => m.direction), ['INBOUND', 'OUTBOUND']);
+  assert.equal(otroHistorial.items[0].id, otro.messageId);
+  step('chat', 'SIMULADO + REAL', '54 mensajes únicos y en orden, con una llegada nueva entre páginas y el otro chat separado');
 }
 
 /** Estado completo que debe sobrevivir a un reinicio con el mismo archivo SQLite. */
@@ -201,6 +245,7 @@ async function capturar() {
   }
   return {
     turnos: filas('SELECT Id, Status, VentanaId, CamionId FROM Turnos ORDER BY Id'),
+    incidentes: filas('SELECT Id, TurnoId, ReportedAtUtc, ResolvedAtUtc FROM IncidentesRuta ORDER BY Id'),
     ventanas: [...(await leerVentanas()).values()].map(w => `${w.id}:${w.occupied}/${w.capacity}`).sort(),
     mensajes,
   };
@@ -218,10 +263,60 @@ function verificarInvariantes(id) {
   step(id, 'REAL', 'SQLite: ocupación de cada ventana = turnos no cancelados; sin turnos activos duplicados por camión');
 }
 
+async function probarIncidente(n, jid, turno, cupo) {
+  const tool = async (sufijo, texto, nombre, args) => {
+    let respuesta;
+    const { resultado, dobles } = await ejecutarCanal(jid, `REHEARSAL-${sufijo}-${n}`, async callTool => {
+      const consulta = await callTool('Lookup Appointments By Phone');
+      assert.equal(consulta.body.find(t => t.id === turno.id)?.status, 'EN_CAMINO');
+      respuesta = await callTool(nombre, { appointmentId: turno.id, ...args });
+      assert.equal(respuesta.status, 'EN_CAMINO');
+      return `[SINTÉTICO] ${nombre} confirmado.`;
+    }, texto);
+    assert.equal(resultado.outputs.get('AI Agent1')?.error, undefined, `El agente doble debe completar ${sufijo}`);
+    assert.deepEqual(dobles, { agente: 1, evolution: 1 },
+      `El aviso ${sufijo} debe recibir una respuesta simulada. Recorrido: ${resultado.trace.join(' → ')}`);
+    return respuesta;
+  };
+  const leerTablero = async () => {
+    const base = SIN_FRONTEND ? API : FRONT;
+    const inventario = await call(`${base}/api/v1/appointments?active=true`);
+    assert.equal(inventario.status, 200);
+    const resumen = inventario.body.find(t => t.id === turno.id);
+    assert.equal(resumen?.status, 'EN_CAMINO');
+    assert.deepEqual(resumen.window, turno.window);
+    const ocupacion = (await leerVentanas(base, SIN_FRONTEND ? DASH : {})).get(instante(turno.window));
+    assert.deepEqual(ocupacion, cupo, 'el incidente conserva la ventana y el cupo');
+    return resumen;
+  };
+
+  const reportado = await tool('INCIDENT', '[SINTÉTICO] Confirmo el pinchazo.', 'Report Incident', {
+    type: 'PINCHAZO', canContinue: false, estimatedDelayMinutes: 30, description: '',
+  });
+  assert.equal(reportado.openIncident.type, 'PINCHAZO');
+  assert.equal(reportado.openIncident.estimatedDelayMinutes, 30);
+  assert.deepEqual((await leerTablero()).openIncident, reportado.openIncident);
+  assert.deepEqual((await detalle(turno.id)).body.openIncident, reportado.openIncident);
+  step(`${n}.A.incidente`, 'SIMULADO + REAL', 'el workflow reporta el incidente y la lectura activa lo muestra con el mismo cupo');
+
+  const resuelto = await tool('RESOLUTION', '[SINTÉTICO] Ya lo arreglé y sigo viaje.', 'Resolve Incident', {});
+  assert.equal(resuelto.openIncident, null);
+  const resumen = await leerTablero();
+  assert.equal(resumen.openIncident, null);
+  assert.deepEqual(resumen.stops, resuelto.stops);
+  assert.equal(resumen.stops.length, 1);
+  const [parada] = resumen.stops;
+  assert.equal(parada.startedAt, reportado.openIncident.reportedAt);
+  assert.ok(Date.parse(parada.endedAt) >= Date.parse(parada.startedAt));
+  assert.deepEqual((await detalle(turno.id)).body.stops, resumen.stops);
+  step(`${n}.A.resolución`, 'SIMULADO + REAL', 'el workflow resuelve el incidente y la API publica la parada sin cambiar estado ni cupo');
+}
+
 async function escenarioA(n) {
   const antes = await leerVentanas();
   const creado = {};
-  const { dobles } = await ejecutarCanal(`${ACTOR_A.phone.slice(1)}@s.whatsapp.net`, `REHEARSAL-A-${n}`, async callTool => {
+  const jid = `${ACTOR_A.phone.slice(1)}@s.whatsapp.net`;
+  const { dobles } = await ejecutarCanal(jid, `REHEARSAL-A-${n}`, async callTool => {
     Object.assign(creado, await callTool('Create Appointment', {
       truckPlate: ACTOR_A.plate, farmCode: ACTOR_A.farm,
       cutAt: new Date(Date.now() - 3_600_000).toISOString(), estimatedLoadTons: 25,
@@ -254,6 +349,7 @@ async function escenarioA(n) {
     assert.equal(respuesta.status, 200, `transición a ${siguiente}`);
     assert.equal(respuesta.body.status, siguiente);
     assert.equal((await detalle(creado.id)).body.status, siguiente, `${siguiente} persistido`);
+    if (siguiente === 'EN_CAMINO') await probarIncidente(n, jid, respuesta.body, ventanas.get(instante(ventana)));
   }
   assert.equal((await transicion(creado.id, 'CANCELADO')).status, 409, 'FINALIZADO no admite cancelación');
   assert.equal((await transicion(creado.id, 'EN_CAMINO')).status, 409, 'FINALIZADO no admite retroceso');
@@ -302,7 +398,7 @@ async function reiniciarYComparar(n, api) {
   for (const turno of despues.turnos) {
     assert.equal((await detalle(turno.Id)).status, 200, 'el turno sigue disponible por la API');
   }
-  step(`${n}.R`, 'REAL', `reinicio con el mismo SQLite: ${despues.turnos.length} turnos, ${despues.ventanas.length} ventanas y ${Object.keys(despues.mensajes).length} conversación(es) idénticos`);
+  step(`${n}.R`, 'REAL', `reinicio con el mismo SQLite: ${despues.turnos.length} turnos, ${despues.ventanas.length} ventanas, ${despues.incidentes.length} incidentes y ${Object.keys(despues.mensajes).length} conversaciones conservados`);
   return nueva;
 }
 
@@ -320,6 +416,7 @@ async function main() {
     });
     await waitFor(FRONT, vite, 'El frontend');
   }
+  await probarHistorialConLlegadas();
   for (let n = 1; n <= EJECUCIONES; n++) {
     console.log(`── Ejecución ${n} de ${EJECUCIONES} ──`);
     await escenarioA(n);

@@ -1,9 +1,10 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Turno } from "../../domain/entities/Turno";
 
 const mocks = vi.hoisted(() => ({
   obtenerTurnos: vi.fn(),
+  obtenerDetalle: vi.fn(),
   crear: vi.fn(),
   cambiarEstado: vi.fn(),
 }));
@@ -13,7 +14,7 @@ vi.mock("../../composition/container", () => ({
     apiUrl: "http://localhost:5000",
     turnos: {
       obtenerTurnosDelDia: { execute: mocks.obtenerTurnos },
-      obtenerDetalleTurno: { execute: vi.fn() },
+      obtenerDetalleTurno: { execute: mocks.obtenerDetalle },
       crearTurnoManual: { execute: mocks.crear },
       cambiarEstadoTurno: { execute: mocks.cambiarEstado },
       cancelarTurno: { execute: vi.fn() },
@@ -79,6 +80,7 @@ describe("ColaTurnosView", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     mocks.obtenerTurnos.mockReset();
+    mocks.obtenerDetalle.mockReset().mockResolvedValue(turno);
     mocks.cambiarEstado.mockReset();
     mocks.crear.mockReset();
   });
@@ -192,6 +194,29 @@ describe("ColaTurnosView", () => {
     await esperar();
 
     expect(mocks.cambiarEstado).toHaveBeenCalledWith("t1", "cancha");
+  });
+
+  it("mantiene el detalle y el rechazo de transición si falla el refresco posterior", async () => {
+    mocks.obtenerTurnos.mockResolvedValue([turno]);
+    mocks.obtenerDetalle.mockResolvedValueOnce(turno).mockRejectedValueOnce(new Error("API no disponible."));
+    const rechazo = "El estado actual del turno no permite esta acción.";
+    mocks.cambiarEstado.mockRejectedValueOnce(new Error(rechazo));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<ColaTurnosView />);
+    await esperar();
+
+    fireEvent.click(screen.getByText(turno.patente));
+    await esperar();
+    const detalle = within(screen.getByRole("heading", { name: "Detalle del turno" }).parentElement!);
+    fireEvent.change(detalle.getByRole("combobox", { name: "Cambiar estado" }), { target: { value: "ingresado" } });
+    await esperar();
+
+    expect(screen.getByText(rechazo)).toBeTruthy();
+    expect(detalle.getByRole("alert").textContent).toContain("Detalle desactualizado.");
+    expect(detalle.getByText(turno.patente)).toBeTruthy();
+    await esperar(INTERVALO_POLLING_MS);
+    expect(detalle.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(rechazo)).toBeTruthy();
   });
 
   it("confirma el alta con fecha y zona, explica los filtros y abre el detalle", async () => {

@@ -66,6 +66,7 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
 
   const [detalleId, setDetalleId] = useState<string | null>(null);
   const [detalle, setDetalle] = useState<Turno | null>(null);
+  const [errorDetalle, setErrorDetalle] = useState<string | null>(null);
 
   const filtrosIncompletos = useMemo(() => validarFiltros(patente, telefono), [patente, telefono]);
 
@@ -88,57 +89,72 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
   const turnos = useMemo(() => vigente?.turnos ?? [], [vigente]);
   const estadoCarga: EstadoCarga = vigente?.estado ?? "cargando";
 
-  // Descarta respuestas viejas si cambian los filtros con una consulta en vuelo.
-  const ultimaConsulta = useRef(0);
+  // Las acciones piden una lectura nueva sin capturar los filtros de su inicio.
+  const revisionActual = useRef(0);
+  const lecturaActual = useRef<{ pendiente: boolean } | null>(null);
+  const recargar = useCallback(() => {
+    setRevisionLista(++revisionActual.current);
+  }, []);
 
-  const cargar = useCallback(async () => {
-    const consulta = ++ultimaConsulta.current;
+  useEffect(() => {
     if (modo === "dia" && !filtrosApi) return;
-    try {
-      const data = modo === "activos"
-        ? await container.turnos.obtenerTurnosActivos.execute()
-        : await container.turnos.obtenerTurnosDelDia.execute(filtrosApi!);
-      if (consulta !== ultimaConsulta.current) return;
-      setResultado({ clave, turnos: data, estado: "ok", error: null, ultimaActualizacion: new Date() });
-    } catch (e) {
-      if (consulta !== ultimaConsulta.current) return;
-      const error = mensaje(e, "No se pudo cargar la cola de turnos.");
-      // Se conserva la última lista válida para estos filtros, pero la
-      // vista la marca como desactualizada.
-      setResultado((prev) =>
-        prev?.clave === clave
-          ? { ...prev, estado: "error", error }
-          : { clave, turnos: [], estado: "error", error, ultimaActualizacion: null }
-      );
-    }
-  }, [modo, filtrosApi, clave]);
+    const consulta = { pendiente: false };
+    lecturaActual.current = consulta;
+    const sigueVigente = () => lecturaActual.current === consulta && revisionLista === revisionActual.current;
+
+    const leer = async () => {
+      if (lecturaActual.current !== consulta || lecturaActual.current.pendiente || revisionLista !== revisionActual.current) return;
+      lecturaActual.current.pendiente = true;
+      try {
+        const data = modo === "activos"
+          ? await container.turnos.obtenerTurnosActivos.execute()
+          : await container.turnos.obtenerTurnosDelDia.execute(filtrosApi!);
+        if (!sigueVigente()) return;
+        setResultado({ clave, turnos: data, estado: "ok", error: null, ultimaActualizacion: new Date() });
+      } catch (e) {
+        if (!sigueVigente()) return;
+        const error = mensaje(e, "No se pudo cargar la cola de turnos.");
+        setResultado((prev) =>
+          prev?.clave === clave
+            ? { ...prev, estado: "error", error }
+            : { clave, turnos: [], estado: "error", error, ultimaActualizacion: null }
+        );
+      } finally {
+        if (lecturaActual.current === consulta) lecturaActual.current.pendiente = false;
+      }
+    };
+
+    void leer();
+    const intervalo = setInterval(leer, INTERVALO_POLLING_MS);
+    return () => {
+      lecturaActual.current = null;
+      clearInterval(intervalo);
+    };
+  }, [modo, filtrosApi, clave, revisionLista]);
 
   // Turno seleccionado y último pedido de detalle emitido. Una respuesta
   // (o un error) de un pedido anterior se descarta: puede llegar después de
   // la de otro turno abierto más tarde, o de un polling más reciente.
   const seleccionado = useRef<string | null>(null);
   const ultimoDetalle = useRef(0);
+  const detalleEnVuelo = useRef<number | null>(null);
 
-  const cargarDetalle = useCallback(async (id: string) => {
+  const cargarDetalle = useCallback(async (id: string, forzar = false) => {
+    if (seleccionado.current !== id || (!forzar && detalleEnVuelo.current !== null)) return;
     const pedido = ++ultimoDetalle.current;
+    detalleEnVuelo.current = pedido;
     const sigueVigente = () => pedido === ultimoDetalle.current && seleccionado.current === id;
     try {
       const turno = await container.turnos.obtenerDetalleTurno.execute(id);
-      if (sigueVigente()) setDetalle(turno);
-    } catch (e) {
       if (!sigueVigente()) return;
-      setErrorAccion(mensaje(e, "No se pudo obtener el detalle del turno."));
-      seleccionado.current = null;
-      setDetalleId(null);
-      setDetalle(null);
+      setDetalle(turno);
+      setErrorDetalle(null);
+    } catch (e) {
+      if (sigueVigente()) setErrorDetalle(mensaje(e, "No se pudo obtener el detalle del turno."));
+    } finally {
+      if (detalleEnVuelo.current === pedido) detalleEnVuelo.current = null;
     }
   }, []);
-
-  useEffect(() => {
-    cargar();
-    const id = setInterval(cargar, INTERVALO_POLLING_MS);
-    return () => clearInterval(id);
-  }, [cargar, revisionLista]);
 
   useEffect(() => {
     if (!detalleId) return;
@@ -148,10 +164,13 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
 
   const abrirDetalle = useCallback(
     (id: string) => {
+      if (seleccionado.current !== id) {
+        setDetalle(null);
+        setErrorDetalle(null);
+      }
       seleccionado.current = id;
       setDetalleId(id);
-      setDetalle(null);
-      cargarDetalle(id);
+      void cargarDetalle(id, true);
     },
     [cargarDetalle]
   );
@@ -159,8 +178,10 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
   const cerrarDetalle = useCallback(() => {
     seleccionado.current = null;
     ultimoDetalle.current++;
+    detalleEnVuelo.current = null;
     setDetalleId(null);
     setDetalle(null);
+    setErrorDetalle(null);
   }, []);
 
   /**
@@ -174,24 +195,25 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
       setEnCurso(id);
       try {
         const actualizado = await accion();
-        // Lo confirmado por la API es lo más reciente: cualquier lectura de
-        // detalle iniciada antes de la mutación queda invalidada. La de la
-        // lista la invalida cargar() en el finally.
-        ultimoDetalle.current++;
         setResultado((prev) =>
           prev && { ...prev, turnos: prev.turnos.map((t) => (t.id === id ? actualizado : t)) }
         );
-        // Aunque el detalle todavía no hubiera cargado (null).
-        if (seleccionado.current === id) setDetalle(actualizado);
+        if (seleccionado.current === id) {
+          // Una lectura previa no puede revertir lo confirmado por la API.
+          ultimoDetalle.current++;
+          detalleEnVuelo.current = null;
+          setDetalle(actualizado);
+          setErrorDetalle(null);
+        }
       } catch (e) {
         setErrorAccion(mensaje(e, "No se pudo actualizar el turno."));
-        if (seleccionado.current) cargarDetalle(seleccionado.current);
+        if (seleccionado.current === id) void cargarDetalle(id, true);
       } finally {
         setEnCurso(null);
-        cargar();
+        recargar();
       }
     },
-    [cargar, cargarDetalle]
+    [recargar, cargarDetalle]
   );
 
   const cambiarEstado = useCallback(
@@ -209,9 +231,10 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
     // El error se propaga al formulario. Solo cambiamos la vista tras el POST confirmado.
     const creado = await container.turnos.crearTurnoManual.execute(datos);
     registrarTurnoManual(creado.id);
-    ultimaConsulta.current++;
     ultimoDetalle.current++;
+    detalleEnVuelo.current = null;
     setErrorAccion(null);
+    setErrorDetalle(null);
     setResultado(null);
     // El día pertenece al desplazamiento emitido por la API, no al navegador.
     setFecha(creado.ventana.inicio.slice(0, 10));
@@ -223,11 +246,10 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
     setDetalleId(creado.id);
     setDetalle(creado);
     // Invalida explícitamente la lista aun si los filtros ya coincidían.
-    // El efecto usa los filtros del próximo render, sin depender de detalleId
-    // ni reutilizar cargar() con los valores anteriores al alta.
-    setRevisionLista((revision) => revision + 1);
+    // El efecto usa los filtros del próximo render.
+    recargar();
     return creado;
-  }, []);
+  }, [recargar]);
 
   const turnosFiltrados = useMemo(() => {
     const texto = busqueda.toLowerCase().trim();
@@ -273,11 +295,12 @@ export function useColaTurnos(modo: "dia" | "activos" = "dia") {
     setTelefono,
     detalleId,
     detalle,
+    errorDetalle,
     abrirDetalle,
     cerrarDetalle,
     crearTurno,
     cambiarEstado,
     cancelar,
-    recargar: cargar,
+    recargar,
   };
 }

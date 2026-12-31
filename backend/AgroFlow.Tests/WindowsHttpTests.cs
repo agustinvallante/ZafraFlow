@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using AgroFlow.Api;
 using AgroFlow.Api.Security;
+using AgroFlow.Application.Appointments;
 using AgroFlow.Data.Appointments;
 using AgroFlow.Domain.Entities;
 using Microsoft.AspNetCore.Hosting;
@@ -115,6 +116,79 @@ public sealed class WindowsHttpTests : IDisposable
         Assert.All(afterCancel, w =>
             Assert.Equal(w.GetProperty("capacity").GetInt32() - w.GetProperty("occupied").GetInt32(),
                 w.GetProperty("available").GetInt32()));
+    }
+
+    [Theory]
+    [InlineData(true, false, null)]
+    [InlineData(false, false, "NO_CAPACITY")]
+    [InlineData(true, true, "ACTIVE_APPOINTMENT_EXISTS")]
+    public async Task Competing_http_requests_recheck_the_last_place_after_both_read_it(
+        bool alternative, bool sameTruck, string? errorCode)
+    {
+        var gate = new LastPlaceGate();
+        using var factory = CreateFactory(gate);
+        using var firstClient = factory.CreateClient();
+        using var secondClient = factory.CreateClient();
+        var preexisting = await CreateAppointmentAsync(firstClient, "+5493815550101", "AF123BC");
+        var windows = (await ListAsync(firstClient, Route)).Take(alternative ? 2 : 1).ToArray();
+        var keptIds = windows.Select(w => w.GetProperty("id").GetGuid()).ToArray();
+        await using (var setup = CreateContext())
+        {
+            await setup.Ventanas.Where(w => !keptIds.Contains(w.Id)).ExecuteDeleteAsync();
+        }
+
+        gate.WindowId = keptIds[0];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var responses = await Task.WhenAll(
+            PostAppointmentAsync(firstClient, "+5493815550121", "AH301AB", timeout.Token),
+            PostAppointmentAsync(secondClient, sameTruck ? "+5493815550121" : "+5493815550122",
+                sameTruck ? "AH301AB" : "AH302AB", timeout.Token));
+        var created = new List<JsonElement>();
+        foreach (var response in responses)
+        {
+            using (response)
+            {
+                var body = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token);
+                if (response.StatusCode == HttpStatusCode.Created)
+                {
+                    Assert.Equal("ASIGNADO", body.GetProperty("status").GetString());
+                    created.Add(body);
+                }
+                else
+                {
+                    Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+                    Assert.Equal(errorCode, body.GetProperty("code").GetString());
+                }
+            }
+        }
+
+        Assert.Equal(errorCode is null ? 2 : 1, created.Count);
+        Assert.Equal(created.Count, created.Select(t => t.GetProperty("id").GetGuid()).Distinct().Count());
+        Assert.Equal(windows.Take(created.Count).Select(w => w.GetProperty("startAt").GetDateTimeOffset()),
+            created.Select(t => t.GetProperty("window").GetProperty("startAt").GetDateTimeOffset()).Order());
+        var afterBooking = await ListAsync(firstClient, Route);
+        Assert.Equal((2, 0), Cupos(afterBooking[0]));
+        if (alternative) Assert.Equal(errorCode is null ? (1, 1) : (0, 2), Cupos(afterBooking[1]));
+
+        var winner = created.Single(t => t.GetProperty("window").GetProperty("startAt").GetDateTimeOffset() ==
+            windows[0].GetProperty("startAt").GetDateTimeOffset()).GetProperty("id").GetGuid();
+        var transition = $"/api/v1/appointments/{winner}/transitions";
+        var cancellation = new { newStatus = "CANCELADO" };
+        var cancellations = await Task.WhenAll(firstClient.PostAsJsonAsync(transition, cancellation, timeout.Token),
+            secondClient.PostAsJsonAsync(transition, cancellation, timeout.Token));
+        var cancellationStatuses = cancellations.Select(r => r.StatusCode).Order().ToArray();
+        foreach (var response in cancellations) response.Dispose();
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], cancellationStatuses);
+
+        await using var verification = CreateContext();
+        var persisted = await verification.Turnos.AsNoTracking().ToListAsync();
+        Assert.Equal(created.Count + 1, persisted.Count);
+        Assert.Contains(persisted, t => t.Id == preexisting && t.IsActive && t.VentanaId == keptIds[0]);
+        Assert.Contains(persisted, t => t.Id == winner && !t.IsActive && t.Status == TurnoEstado.Cancelado);
+        Assert.All(persisted.Where(t => t.Id != winner), t => Assert.True(t.IsActive));
+        foreach (var window in await verification.Ventanas.ToListAsync())
+            Assert.Equal(persisted.Count(t => t.VentanaId == window.Id && t.Status != TurnoEstado.Cancelado), window.Occupied);
+        Assert.Equal((1, 1), Cupos((await ListAsync(firstClient, Route))[0]));
     }
 
     // Una ventana al final del día local cae en el día siguiente en UTC: la
@@ -295,17 +369,21 @@ public sealed class WindowsHttpTests : IDisposable
 
     private static async Task<Guid> CreateAppointmentAsync(HttpClient client, string phone, string plate)
     {
-        using var response = await client.PostAsJsonAsync("/api/v1/appointments", new
+        using var response = await PostAppointmentAsync(client, phone, plate);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+    }
+
+    private static Task<HttpResponseMessage> PostAppointmentAsync(HttpClient client, string phone, string plate,
+        CancellationToken cancellationToken = default) =>
+        client.PostAsJsonAsync("/api/v1/appointments", new
         {
             carrierPhone = phone,
             truckPlate = plate,
             farmCode = "FINCA-NORTE",
             cutAt = "2026-09-28T05:30:00-03:00",
             estimatedLoadTons = 28.5
-        });
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-        return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
-    }
+        }, cancellationToken);
 
     private async Task<string> SnapshotAsync()
     {
@@ -334,7 +412,7 @@ public sealed class WindowsHttpTests : IDisposable
         return client.SendAsync(request);
     }
 
-    private WebApplicationFactory<Program> CreateFactory() => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+    private WebApplicationFactory<Program> CreateFactory(LastPlaceGate? gate = null) => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
     {
         builder.UseEnvironment("Development");
         builder.UseSetting("LocalDemo:Enabled", "true");
@@ -347,8 +425,65 @@ public sealed class WindowsHttpTests : IDisposable
         {
             services.RemoveAll<TimeProvider>();
             services.AddSingleton<TimeProvider>(new FixedClock());
+            if (gate is not null)
+            {
+                services.AddScoped<EfAppointmentStore>();
+                services.RemoveAll<IAppointmentStore>();
+                services.AddScoped<IAppointmentStore>(provider => new GatedAppointmentStore(
+                    provider.GetRequiredService<EfAppointmentStore>(), gate));
+            }
         });
     });
+
+    private sealed class LastPlaceGate
+    {
+        private readonly TaskCompletionSource _bothRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _readers;
+
+        public Guid? WindowId { get; set; }
+
+        public Task WaitAsync(AppointmentCreationContext? context, CancellationToken cancellationToken)
+        {
+            if (WindowId is not { } id) return Task.CompletedTask;
+            Assert.NotNull(context);
+            Assert.False(context.HasActiveAppointment);
+            var window = Assert.Single(context.Windows, w => w.Id == id);
+            Assert.Equal(1, window.Capacity - window.Occupied);
+            if (Interlocked.Increment(ref _readers) == 2) _bothRead.SetResult();
+            return _bothRead.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    // La barrera sólo coordina la lectura. La asignación y la escritura usan EF y SQLite reales.
+    private sealed class GatedAppointmentStore(EfAppointmentStore store, LastPlaceGate gate) : IAppointmentStore
+    {
+        public async Task<AppointmentCreationContext?> GetCreationContextAsync(CreateAppointmentCommand command,
+            CancellationToken cancellationToken)
+        {
+            var context = await store.GetCreationContextAsync(command, cancellationToken);
+            await gate.WaitAsync(context, cancellationToken);
+            return context;
+        }
+
+        public Task<AppointmentCreateResult> TryCreateAssignedAsync(CreateAppointmentCommand command, Guid windowId,
+            CancellationToken cancellationToken) => store.TryCreateAssignedAsync(command, windowId, cancellationToken);
+
+        public Task<IReadOnlyList<AppointmentSummary>> ListAsync(AppointmentQuery query, CancellationToken cancellationToken) =>
+            store.ListAsync(query, cancellationToken);
+
+        public Task<AppointmentSnapshot?> GetAsync(Guid id, CancellationToken cancellationToken) =>
+            store.GetAsync(id, cancellationToken);
+
+        public Task<AppointmentTransitionResult> TryTransitionAsync(Guid id, AppointmentStatus expectedStatus,
+            AppointmentStatus nextStatus, bool releaseCapacity, bool resolveOpenIncident, CancellationToken cancellationToken) =>
+            store.TryTransitionAsync(id, expectedStatus, nextStatus, releaseCapacity, resolveOpenIncident, cancellationToken);
+
+        public Task<AppointmentIncidentResult> TryReportIncidentAsync(Guid id, ReportRouteIncidentCommand command,
+            CancellationToken cancellationToken) => store.TryReportIncidentAsync(id, command, cancellationToken);
+
+        public Task<AppointmentIncidentResult> TryResolveIncidentAsync(Guid id, CancellationToken cancellationToken) =>
+            store.TryResolveIncidentAsync(id, cancellationToken);
+    }
 
     private AgroFlowDbContext CreateContext() => new(new DbContextOptionsBuilder<AgroFlowDbContext>()
         .UseSqlite($"Data Source={_dbPath};Default Timeout=5")

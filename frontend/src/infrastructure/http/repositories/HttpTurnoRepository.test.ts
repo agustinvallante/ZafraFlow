@@ -76,6 +76,7 @@ describe("HttpTurnoRepository.cambiarEstado", () => {
     expect(error).toBeInstanceOf(ApiError);
     expect(error.status).toBe(409);
     expect(error.code).toBe("INVALID_TRANSITION");
+    expect(error.message).toBe("El estado actual del turno no permite esta acción.");
   });
 
   it("rechaza sin llamar a la API un estado que el contrato no tiene", async () => {

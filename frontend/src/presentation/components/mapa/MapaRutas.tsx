@@ -69,7 +69,7 @@ function DetalleCamion({ viaje: v, ahoraMs, ancla, onCerrar }: DetalleCamionProp
   const incidente = v.turno?.incidente;
   const llegada =
     estado === "en-playa"
-      ? `${hora(v.llegadaMs)} (llegó)`
+      ? v.llegadaMs === null ? "Confirmada · hora sin registrar" : `${hora(v.llegadaMs)} (llegó)`
       : estado === "en-puerta"
         ? `${hora(v.llegadaEstimadaMs)} (esperando ingreso)`
         : incidente
@@ -85,7 +85,7 @@ function DetalleCamion({ viaje: v, ahoraMs, ancla, onCerrar }: DetalleCamionProp
     ["Sale de", v.finca.nombre],
     // Un turno asignado todavía no salió: su salida depende del aviso del transportista.
     ["Salida", v.turno && estado === "programado" ? "Sin aviso" : hora(v.viaje.salidaMs)],
-    ["Llegada", llegada],
+    [v.turno && estado !== "en-playa" ? "Llegada estimada" : "Llegada", llegada],
     ["Distancia", km(v.distanciaKm)],
     ["Restante", km(restanteKm)],
     ["Velocidad", `${v.viaje.velocidadKmh} km/h`],
@@ -123,7 +123,7 @@ function DetalleCamion({ viaje: v, ahoraMs, ancla, onCerrar }: DetalleCamionProp
           </div>
         ))}
       </dl>
-      <p>Posición y llegada estimadas, sin GPS.</p>
+      <p>{v.turno && estado === "en-playa" ? "Posición estimada, sin GPS" : "Posición y llegada estimadas, sin GPS."}</p>
     </div>
   );
 }
@@ -180,10 +180,14 @@ export function MapaRutas({ ingenio, fincas, viajes, ahoraMs }: MapaRutasProps) 
     };
   }, [ingenio, fincas]);
 
-  const llegados = viajes
-    .filter((v) => v.situacion.estado === "en-playa")
-    .sort((a, b) => b.llegadaMs - a.llegadaMs);
-  const ultimaLlegada = llegados[0];
+  const llegados = viajes.filter((v) => v.situacion.estado === "en-playa");
+  let avisoLlegadas: string | undefined;
+  if (llegados.length > 1 && llegados.some((v) => v.llegadaMs === null)) {
+    avisoLlegadas = `${llegados.length} CAMIONES LLEGARON`;
+  } else if (llegados.length > 0) {
+    const [ultimo] = llegados.sort((a, b) => (b.llegadaMs ?? 0) - (a.llegadaMs ?? 0));
+    avisoLlegadas = `${ultimo.viaje.patente} · LLEGÓ${llegados.length > 1 ? ` (+${llegados.length - 1})` : ""}`;
+  }
   const rutaDe = (v: ViajeCalculado) => marcas.find((m) => m.finca.id === v.finca.id)?.ruta ?? null;
 
   // Las demoras eligen primero: son lo que más importa ver. Los que esperan en la puerta siguen sobre la ruta.
@@ -266,7 +270,7 @@ export function MapaRutas({ ingenio, fincas, viajes, ahoraMs }: MapaRutasProps) 
               width={RADIO_HALO * 2}
               height={RADIO_HALO * 2}
               rx={3}
-              className={`mapa-ingenio-halo ${ultimaLlegada ? "con-llegada" : ""}`}
+              className={`mapa-ingenio-halo ${avisoLlegadas ? "con-llegada" : ""}`}
             />
             <rect
               x={posIngenio.x - LADO_INGENIO / 2}
@@ -278,9 +282,9 @@ export function MapaRutas({ ingenio, fincas, viajes, ahoraMs }: MapaRutasProps) 
             <text x={posIngenio.x} y={posIngenio.y - 24} textAnchor="middle" className="mapa-texto ingenio">
               {ingenio.nombre.toUpperCase()}
             </text>
-            {ultimaLlegada && (
+            {avisoLlegadas && (
               <text x={xAviso} y={posIngenio.y - 42} textAnchor="middle" className="mapa-llegada">
-                ✓ {ultimaLlegada.viaje.patente} · LLEGÓ{llegados.length > 1 ? ` (+${llegados.length - 1})` : ""}
+                ✓ {avisoLlegadas}
               </text>
             )}
           </g>
